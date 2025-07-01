@@ -1,145 +1,172 @@
-var sodium = require('sodium-native')
-var assert = require('nanoassert')
+import { promisify } from 'node:util'
 
-module.exports = SecurePassword
-SecurePassword.HASH_BYTES = sodium.crypto_pwhash_STRBYTES
+import sodium from 'sodium-native'
 
-SecurePassword.PASSWORD_BYTES_MIN = sodium.crypto_pwhash_PASSWD_MIN
-SecurePassword.PASSWORD_BYTES_MAX = sodium.crypto_pwhash_PASSWD_MAX
+const cryptoPwhashStrAsync = promisify(sodium.crypto_pwhash_str_async)
+const cryptoPwhashStrVerifyAsync = promisify(sodium.crypto_pwhash_str_verify_async)
+const cryptoPwhashStrNeedsRehash = sodium.crypto_pwhash_str_needs_rehash
 
-SecurePassword.MEMLIMIT_MIN = sodium.crypto_pwhash_MEMLIMIT_MIN
-SecurePassword.MEMLIMIT_MAX = sodium.crypto_pwhash_MEMLIMIT_MAX
-SecurePassword.OPSLIMIT_MIN = sodium.crypto_pwhash_OPSLIMIT_MIN
-SecurePassword.OPSLIMIT_MAX = sodium.crypto_pwhash_OPSLIMIT_MAX
+// Sodium constants
 
-SecurePassword.MEMLIMIT_DEFAULT = sodium.crypto_pwhash_MEMLIMIT_INTERACTIVE
-SecurePassword.OPSLIMIT_DEFAULT = sodium.crypto_pwhash_OPSLIMIT_INTERACTIVE
+export const HASH_BYTES = sodium.crypto_pwhash_STRBYTES
+export const PASSWORD_BYTES_MIN = sodium.crypto_pwhash_PASSWD_MIN
+export const PASSWORD_BYTES_MAX = sodium.crypto_pwhash_PASSWD_MAX
+export const MEMLIMIT_MIN = sodium.crypto_pwhash_MEMLIMIT_MIN
+export const MEMLIMIT_MAX = sodium.crypto_pwhash_MEMLIMIT_MAX
+export const OPSLIMIT_MIN = sodium.crypto_pwhash_OPSLIMIT_MIN
+export const OPSLIMIT_MAX = sodium.crypto_pwhash_OPSLIMIT_MAX
+export const MEMLIMIT_DEFAULT = sodium.crypto_pwhash_MEMLIMIT_INTERACTIVE
+export const OPSLIMIT_DEFAULT = sodium.crypto_pwhash_OPSLIMIT_INTERACTIVE
 
-SecurePassword.INVALID_UNRECOGNIZED_HASH = Symbol('INVALID_UNRECOGNIZED_HASH')
-SecurePassword.INVALID = Symbol('INVALID')
-SecurePassword.VALID = Symbol('VALID')
-SecurePassword.VALID_NEEDS_REHASH = Symbol('VALID_NEEDS_REHASH')
+// Symbols
 
-function SecurePassword (opts) {
-  if (!(this instanceof SecurePassword)) return new SecurePassword(opts)
-  opts = opts || {}
+export const INVALID = Symbol('INVALID')
+export const INVALID_UNRECOGNIZED_HASH = Symbol('INVALID_UNRECOGNIZED_HASH')
+export const VALID = Symbol('VALID')
+export const VALID_NEEDS_REHASH = Symbol('VALID_NEEDS_REHASH')
 
-  if (opts.memlimit == null) this.memlimit = SecurePassword.MEMLIMIT_DEFAULT
-  else this.memlimit = opts.memlimit
+/** @typedef {typeof INVALID | typeof INVALID_UNRECOGNIZED_HASH | typeof VALID | typeof VALID_NEEDS_REHASH} VerificationResult */
 
-  assert(this.memlimit >= SecurePassword.MEMLIMIT_MIN, 'opts.memlimit must be at least MEMLIMIT_MIN (' + SecurePassword.MEMLIMIT_MIN + ')')
-  assert(this.memlimit <= SecurePassword.MEMLIMIT_MAX, 'opts.memlimit must be at most MEMLIMIT_MAX (' + SecurePassword.MEMLIMIT_MAX + ')')
+/**
+ * Checks if a hash buffer uses a recognized Argon2 algorithm.
+ *
+ * @param {Buffer} hashBuf
+ * @returns {boolean}
+ */
+const recognizedAlgorithm = hashBuf => hashBuf.includes('$argon2i$') || hashBuf.includes('$argon2id$')
 
-  if (opts.opslimit == null) this.opslimit = SecurePassword.OPSLIMIT_DEFAULT
-  else this.opslimit = opts.opslimit
+/**
+ * @typedef SecurePasswordOptions
+ * @property {number} [memlimit] - Memory limit for hashing (default: MEMLIMIT_DEFAULT)
+ * @property {number} [opslimit] - Operations limit for hashing (default: OPSLIMIT_DEFAULT)
+ */
 
-  assert(this.opslimit >= SecurePassword.OPSLIMIT_MIN, 'opts.opslimit must be at least OPSLIMIT_MIN (' + SecurePassword.OPSLIMIT_MIN + ')')
-  assert(this.opslimit <= SecurePassword.OPSLIMIT_MAX, 'opts.memlimit must be at most OPSLIMIT_MAX (' + SecurePassword.OPSLIMIT_MAX + ')')
-}
+/**
+ * Argon2 password hashing and verification utility using sodium-native.
+ *
+ * @class
+ */
+export class SecurePassword {
+  #memlimit
+  #opslimit
 
-SecurePassword.prototype.hashSync = function (passwordBuf) {
-  assert(Buffer.isBuffer(passwordBuf), 'passwordBuf must be Buffer')
-  assert(passwordBuf.length >= SecurePassword.PASSWORD_BYTES_MIN, 'passwordBuf must be at least PASSWORD_BYTES_MIN (' + SecurePassword.PASSWORD_BYTES_MIN + ')')
-  assert(passwordBuf.length < SecurePassword.PASSWORD_BYTES_MAX, 'passwordBuf must be shorter than PASSWORD_BYTES_MAX (' + SecurePassword.PASSWORD_BYTES_MAX + ')')
+  /**
+   * @param {SecurePasswordOptions} [opts]
+   */
+  constructor (opts = {}) {
+    const {
+      memlimit = MEMLIMIT_DEFAULT,
+      opslimit = OPSLIMIT_DEFAULT,
+    } = opts
 
-  // Unsafe is okay here since sodium will overwrite all bytes
-  var hashBuf = Buffer.allocUnsafe(SecurePassword.HASH_BYTES)
-  sodium.crypto_pwhash_str(hashBuf, passwordBuf, this.opslimit, this.memlimit)
+    if (memlimit < MEMLIMIT_MIN) throw new Error('opts.memlimit must be at least MEMLIMIT_MIN (' + MEMLIMIT_MIN + ')')
+    if (memlimit > MEMLIMIT_MAX) throw new Error('opts.memlimit must be at most MEMLIMIT_MAX (' + MEMLIMIT_MAX + ')')
 
-  // Note that this buffer may have trailing NULL bytes, which is by design
-  // (of libsodium). The trailing NULL bytes can be safely trimmed if need
-  // be per libsodium docs. This is a TODO as we currently don't handle this case
-  return hashBuf
-}
+    if (opslimit < OPSLIMIT_MIN) throw new Error('opts.opslimit must be at least OPSLIMIT_MIN (' + OPSLIMIT_MIN + ')')
+    if (opslimit > OPSLIMIT_MAX) throw new Error('opts.opslimit must be at most OPSLIMIT_MAX (' + OPSLIMIT_MAX + ')')
 
-SecurePassword.prototype.hash = function (passwordBuf, cb) {
-  // support promises
-  if (cb === undefined) {
-    return new Promise((resolve, reject) => {
-      this.hash(passwordBuf, function (err, hashBuf) {
-        if (err) {
-          reject(err)
-          return
-        }
-
-        resolve(hashBuf)
-      })
-    })
+    this.#memlimit = memlimit
+    this.#opslimit = opslimit
   }
 
-  assert(Buffer.isBuffer(passwordBuf), 'passwordBuf must be Buffer')
-  assert(passwordBuf.length >= SecurePassword.PASSWORD_BYTES_MIN, 'passwordBuf must be at least PASSWORD_BYTES_MIN (' + SecurePassword.PASSWORD_BYTES_MIN + ')')
-  assert(passwordBuf.length < SecurePassword.PASSWORD_BYTES_MAX, 'passwordBuf must be shorter than PASSWORD_BYTES_MAX (' + SecurePassword.PASSWORD_BYTES_MAX + ')')
-  assert(typeof cb === 'function', 'cb must be function')
+  /**
+   * Hash a password buffer synchronously.
+   *
+   * @param {Buffer} passwordBuf - The password as a Buffer.
+   * @returns {Buffer} The resulting hash Buffer.
+   */
+  hashSync (passwordBuf) {
+    if (!Buffer.isBuffer(passwordBuf)) throw new TypeError('passwordBuf must be Buffer')
+    if (passwordBuf.length < PASSWORD_BYTES_MIN) throw new Error('passwordBuf must be at least PASSWORD_BYTES_MIN (' + PASSWORD_BYTES_MIN + ')')
+    if (passwordBuf.length >= PASSWORD_BYTES_MAX) throw new Error('passwordBuf must be shorter than PASSWORD_BYTES_MAX (' + PASSWORD_BYTES_MAX + ')')
 
-  // Unsafe is okay here since sodium will overwrite all bytes
-  var hashBuf = Buffer.allocUnsafe(SecurePassword.HASH_BYTES)
-  sodium.crypto_pwhash_str_async(hashBuf, passwordBuf, this.opslimit, this.memlimit, function (err) {
-    if (err) return cb(err)
+    // Unsafe is okay here since sodium will overwrite all bytes
+    const hashBuf = Buffer.allocUnsafe(HASH_BYTES)
+    sodium.crypto_pwhash_str(hashBuf, passwordBuf, this.#opslimit, this.#memlimit)
 
-    return cb(null, hashBuf)
-  })
-}
-
-SecurePassword.prototype.verifySync = function (passwordBuf, hashBuf) {
-  assert(Buffer.isBuffer(passwordBuf), 'passwordBuf must be Buffer')
-  assert(passwordBuf.length >= SecurePassword.PASSWORD_BYTES_MIN, 'passwordBuf must be at least PASSWORD_BYTES_MIN (' + SecurePassword.PASSWORD_BYTES_MIN + ')')
-  assert(passwordBuf.length < SecurePassword.PASSWORD_BYTES_MAX, 'passwordBuf must be shorter than PASSWORD_BYTES_MAX (' + SecurePassword.PASSWORD_BYTES_MAX + ')')
-
-  assert(Buffer.isBuffer(hashBuf), 'hashBuf must be Buffer')
-  assert(hashBuf.length === SecurePassword.HASH_BYTES, 'hashBuf must be HASH_BYTES (' + SecurePassword.HASH_BYTES + ')')
-
-  if (recognizedAlgorithm(hashBuf) === false) return SecurePassword.INVALID_UNRECOGNIZED_HASH
-
-  if (sodium.crypto_pwhash_str_verify(hashBuf, passwordBuf) === false) {
-    return SecurePassword.INVALID
+    // Note that this buffer may have trailing NULL bytes, which is by design
+    // (of libsodium). The trailing NULL bytes can be safely trimmed if need
+    // be per libsodium docs. This is a TODO as we currently don't handle this case
+    return hashBuf
   }
 
-  if (sodium.crypto_pwhash_str_needs_rehash(hashBuf, this.opslimit, this.memlimit)) {
-    return SecurePassword.VALID_NEEDS_REHASH
+  /**
+   * Hash a password buffer asynchronously.
+   *
+   * @param {Buffer} passwordBuf - The password as a Buffer.
+   * @returns {Promise<Buffer>}
+   */
+  async hash (passwordBuf) {
+    if (!Buffer.isBuffer(passwordBuf)) throw new TypeError('passwordBuf must be Buffer')
+    if (passwordBuf.length < PASSWORD_BYTES_MIN) throw new Error('passwordBuf must be at least PASSWORD_BYTES_MIN (' + PASSWORD_BYTES_MIN + ')')
+    if (passwordBuf.length >= PASSWORD_BYTES_MAX) throw new Error('passwordBuf must be shorter than PASSWORD_BYTES_MAX (' + PASSWORD_BYTES_MAX + ')')
+
+    // Unsafe is okay here since sodium will overwrite all bytes
+    const hashBuf = Buffer.allocUnsafe(HASH_BYTES)
+
+    await cryptoPwhashStrAsync(hashBuf, passwordBuf, this.#opslimit, this.#memlimit)
+
+    return hashBuf
   }
 
-  return SecurePassword.VALID
-}
+  /**
+   * Verify a password against a hash synchronously.
+   *
+   * @param {Buffer} passwordBuf - The password as a Buffer.
+   * @param {Buffer} hashBuf - The hash as a Buffer.
+   * @returns {VerificationResult} One of INVALID, VALID, VALID_NEEDS_REHASH, or INVALID_UNRECOGNIZED_HASH.
+   */
+  verifySync (passwordBuf, hashBuf) {
+    if (!Buffer.isBuffer(passwordBuf)) throw new TypeError('passwordBuf must be Buffer')
+    if (passwordBuf.length < PASSWORD_BYTES_MIN) throw new Error('passwordBuf must be at least PASSWORD_BYTES_MIN (' + PASSWORD_BYTES_MIN + ')')
+    if (passwordBuf.length >= PASSWORD_BYTES_MAX) throw new Error('passwordBuf must be shorter than PASSWORD_BYTES_MAX (' + PASSWORD_BYTES_MAX + ')')
 
-SecurePassword.prototype.verify = function (passwordBuf, hashBuf, cb) {
-  // support promises
-  if (cb === undefined) {
-    return new Promise((resolve, reject) => {
-      this.verify(passwordBuf, hashBuf, function (err, bool) {
-        if (err) {
-          reject(err)
-          return
-        }
+    if (!Buffer.isBuffer(hashBuf)) throw new TypeError('hashBuf must be Buffer')
+    if (hashBuf.length !== HASH_BYTES) throw new Error('hashBuf must be HASH_BYTES (' + HASH_BYTES + ')')
 
-        resolve(bool)
-      })
-    })
-  }
-
-  assert(Buffer.isBuffer(passwordBuf), 'passwordBuf must be Buffer')
-  assert(passwordBuf.length >= SecurePassword.PASSWORD_BYTES_MIN, 'passwordBuf must be at least PASSWORD_BYTES_MIN (' + SecurePassword.PASSWORD_BYTES_MIN + ')')
-  assert(passwordBuf.length < SecurePassword.PASSWORD_BYTES_MAX, 'passwordBuf must be shorter than PASSWORD_BYTES_MAX (' + SecurePassword.PASSWORD_BYTES_MAX + ')')
-  assert(typeof cb === 'function', 'cb must be function')
-
-  assert(Buffer.isBuffer(hashBuf), 'hashBuf must be Buffer')
-  assert(hashBuf.length === SecurePassword.HASH_BYTES, 'hashBuf must be HASH_BYTES (' + SecurePassword.HASH_BYTES + ')')
-
-  if (recognizedAlgorithm(hashBuf) === false) return process.nextTick(cb, null, SecurePassword.INVALID_UNRECOGNIZED_HASH)
-
-  sodium.crypto_pwhash_str_verify_async(hashBuf, passwordBuf, function (err, bool) {
-    if (err) return cb(err)
-
-    if (bool === false) return cb(null, SecurePassword.INVALID)
-
-    if (sodium.crypto_pwhash_str_needs_rehash(hashBuf, this.opslimit, this.memlimit)) {
-      return cb(null, SecurePassword.VALID_NEEDS_REHASH)
+    if (recognizedAlgorithm(hashBuf) === false) {
+      return INVALID_UNRECOGNIZED_HASH
     }
 
-    return cb(null, SecurePassword.VALID)
-  }.bind(this))
-}
+    if (sodium.crypto_pwhash_str_verify(hashBuf, passwordBuf) === false) {
+      return INVALID
+    }
 
-function recognizedAlgorithm (hashBuf) {
-  return hashBuf.indexOf('$argon2i$') > -1 || hashBuf.indexOf('$argon2id$') > -1
+    if (sodium.crypto_pwhash_str_needs_rehash(hashBuf, this.#opslimit, this.#memlimit)) {
+      return VALID_NEEDS_REHASH
+    }
+
+    return VALID
+  }
+
+  /**
+   * Verify a password against a hash asynchronously.
+   *
+   * @param {Buffer} passwordBuf - The password as a Buffer.
+   * @param {Buffer} hashBuf - The hash as a Buffer.
+   * @returns {Promise<VerificationResult>}
+   */
+  async verify (passwordBuf, hashBuf) {
+    if (!Buffer.isBuffer(passwordBuf)) throw new TypeError('passwordBuf must be Buffer')
+    if (passwordBuf.length < PASSWORD_BYTES_MIN) throw new Error('passwordBuf must be at least PASSWORD_BYTES_MIN (' + PASSWORD_BYTES_MIN + ')')
+    if (passwordBuf.length >= PASSWORD_BYTES_MAX) throw new Error('passwordBuf must be shorter than PASSWORD_BYTES_MAX (' + PASSWORD_BYTES_MAX + ')')
+
+    if (!Buffer.isBuffer(hashBuf)) throw new TypeError('hashBuf must be Buffer')
+    if (hashBuf.length !== HASH_BYTES) throw new Error('hashBuf must be HASH_BYTES (' + HASH_BYTES + ')')
+
+    if (recognizedAlgorithm(hashBuf) === false) {
+      return INVALID_UNRECOGNIZED_HASH
+    }
+
+    const bool = await cryptoPwhashStrVerifyAsync(hashBuf, passwordBuf)
+
+    if (bool === false) {
+      return INVALID
+    }
+    if (cryptoPwhashStrNeedsRehash(hashBuf, this.#opslimit, this.#memlimit)) {
+      return VALID_NEEDS_REHASH
+    }
+
+    return VALID
+  }
 }

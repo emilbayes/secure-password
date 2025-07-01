@@ -1,0 +1,11 @@
+{
+  "extends": "@voxpelli/tsconfig/node20.json",
+  "files": [
+    "eslint.config.js",
+    "index.js",
+    "test.js"
+  ],
+  "compilerOptions": {
+    "skipLibCheck": true
+  }
+}
